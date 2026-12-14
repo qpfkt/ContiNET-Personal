@@ -1,0 +1,25 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.10', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run regression tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Verify generated installers
+        run: |
+          sh build.sh
+          bash -n setup.sh
+          sh -n paste-into-server.txt
+          git diff --exit-code -- setup.sh paste-into-server.txt

@@ -1,0 +1,260 @@
+#!/bin/sh
+# ContiNET Personal setup.sh: turn a server into a VPN with subscription links and a web panel.
+# By ContiNET: https://github.com/qpfkt/ContiNET-Personal (Apache License 2.0: keep the credit in NOTICE).
+#   sing-box serves VLESS-Reality (TCP) and Hysteria2 (UDP): one node for the server itself,
+#   plus one per SOCKS5 proxy country. Caddy serves the links and the panel over HTTPS.
+#   Installs the "vpn" command for later changes.
+# Run as root:  sh setup.sh      Safe to run again: keys, links and countries are kept.
+# For Debian and Ubuntu.
+
+# ---- Settings. Blank means automatic. ------------------------------------------------------
+SERVER_NAME=""          # this server's name in your app (blank: the country it's in, e.g. Japan)
+PANEL="yes"             # web panel for adding countries and links: yes or no
+PANEL_PASSWORD=""       # blank: setup makes one up and shows it (see it again with: vpn panel)
+# SOCKS5 proxies to add, one per line: host:port:user:pass  or  user:pass@host:port
+# Each is named after the country it exits in: USA, or USA-1 and USA-2 for two in the same country.
+# To pick a name instead, write Name=proxy. Blank: setup asks you.
+# Don't share or commit a copy of this file with real proxies in it.
+PROXIES='
+'
+PROXY_LIMIT=""          # most connections each proxy allows at once (its "threads"), e.g. 100; blank: no limit
+# NordVPN SOCKS5 proxies: your service credentials (Nord Account > NordVPN > Set up NordVPN manually) and the
+# places to add, from: nl se us amsterdam stockholm atlanta chicago dallas los-angeles new-york phoenix
+NORD_USER=""
+NORD_PASS=""
+NORD_PLACES=""          # e.g. "amsterdam, stockholm, los-angeles"
+REALITY_SNI="www.microsoft.com"   # the site the normal (VLESS) link looks like
+HY2="yes"               # also make Hysteria2 (UDP) links: yes or no
+HY2_SNI="bing.com"
+VLESS_PORT=443          # TCP
+HY2_PORT=443            # UDP
+SUB_PORT=8443           # TCP: subscription links and panel (HTTPS)
+SUB_HTTP_PORT=80        # TCP: needed for the free HTTPS certificate; keep it 80
+PANEL_PORT=8099         # local only, behind Caddy; change it only if something else uses it
+API_PORT=8098           # local only: how the guard sees and closes connections; change it only if it's taken
+PROBE_PORT=8097         # local only: how health checks reach WireGuard countries; change it only if it's taken
+SUB_DOMAIN=""           # blank: <ip>.sslip.io
+PUBLIC_IP=""            # blank: detected
+BBR="yes"               # faster TCP: yes or no
+# --------------------------------------------------------------------------------------------
+
+# Started with sh? Carry on in bash.
+if [ -z "${BASH_VERSION:-}" ]; then
+  [ -f "$0" ] || { echo "Save this script to a file first, then run: sh setup.sh"; exit 1; }
+  exec bash "$0" "$@"
+fi
+set -euo pipefail
+
+say() { printf '\n== %s ==\n' "$*"; }
+die() { printf '\nStopped: %s\n' "$*" >&2; exit 1; }
+VPN=/usr/local/bin/vpn
+
+[ "$(id -u)" -eq 0 ] || die "Run as root first: sudo -i"
+command -v apt-get >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "This script is for Debian and Ubuntu."
+for v in PANEL HY2 BBR; do
+  case "${!v}" in yes|no) ;; *) die "$v must be yes or no." ;; esac
+done
+for v in VLESS_PORT HY2_PORT SUB_PORT SUB_HTTP_PORT PANEL_PORT API_PORT PROBE_PORT; do
+  [[ "${!v}" =~ ^[0-9]+$ ]] && [ "${!v}" -ge 1 ] && [ "${!v}" -le 65535 ] || die "$v must be a port number (1-65535)."
+  printf -v "$v" '%d' "$((10#${!v}))"
+done
+[ "$(printf '%s\n' "$VLESS_PORT" "$SUB_PORT" "$SUB_HTTP_PORT" "$PANEL_PORT" "$API_PORT" "$PROBE_PORT" | sort -u | wc -l)" -eq 6 ] ||
+  die "VLESS_PORT, SUB_PORT, SUB_HTTP_PORT, PANEL_PORT, API_PORT and PROBE_PORT must all be different."
+[ -z "$PROXY_LIMIT" ] || [[ "$PROXY_LIMIT" =~ ^[0-9]+$ ]] || die "PROXY_LIMIT must be a number, like 100, or blank."
+case "$(uname -m)" in x86_64|amd64|aarch64|arm64|armv7l|armv6l|ppc64le|riscv64|s390x) ;;
+  *) die "This CPU type ($(uname -m)) isn't supported." ;; esac
+
+say "Setting up ContiNET Personal: installing what's needed"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq >/dev/null || die "apt-get update failed. Check the server's internet connection."
+apt-get install -y -qq curl openssl tar ca-certificates python3 qrencode iproute2 >/dev/null ||
+  die "Couldn't install curl, openssl, tar, ca-certificates, python3, qrencode and iproute2."
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null || die "This needs Python 3.6 or newer."
+
+say "Installing the vpn command"
+mkdir -p /usr/local/bin
+cat > "$VPN.new" <<'VPN_PY_EOF'
+@@VPN_PY@@
+VPN_PY_EOF
+chmod 755 "$VPN.new" && mv -f "$VPN.new" "$VPN"
+
+say "Creating the service users and folders"
+mkuser() {
+  id -u "$1" >/dev/null 2>&1 && return 0
+  local nl; nl=$(command -v nologin 2>/dev/null || echo /bin/false)
+  useradd --system --user-group --no-create-home --home-dir /var/lib/vpn --shell "$nl" "$1"
+}
+mkuser vpn; mkuser vpn-web
+mkdir -p /etc/vpn /etc/vpn-web /var/lib/vpn/sing-box /var/lib/vpn/caddy /var/www/vpn-sub
+chown -R vpn:vpn /etc/vpn /var/lib/vpn/sing-box; chmod 700 /etc/vpn /var/lib/vpn/sing-box
+chown root:vpn-web /etc/vpn-web; chmod 750 /etc/vpn-web
+chown vpn-web:vpn-web /var/lib/vpn/caddy; chmod 700 /var/lib/vpn/caddy; chmod 755 /var/lib/vpn
+chown -R vpn:vpn-web /var/www/vpn-sub; chmod 2750 /var/www/vpn-sub
+find /var/www/vpn-sub -type f -exec chmod 640 {} + 2>/dev/null || true
+
+say "Getting sing-box and Caddy"
+"$VPN" update
+
+say "Making keys and settings"
+SERVER_NAME="$SERVER_NAME" PANEL="$PANEL" PANEL_PASSWORD="$PANEL_PASSWORD" REALITY_SNI="$REALITY_SNI" \
+  HY2="$HY2" HY2_SNI="$HY2_SNI" VLESS_PORT="$VLESS_PORT" HY2_PORT="$HY2_PORT" SUB_PORT="$SUB_PORT" \
+  SUB_HTTP_PORT="$SUB_HTTP_PORT" PANEL_PORT="$PANEL_PORT" API_PORT="$API_PORT" PROBE_PORT="$PROBE_PORT" SUB_DOMAIN="$SUB_DOMAIN" \
+  PUBLIC_IP="$PUBLIC_IP" "$VPN" init
+/usr/local/bin/caddy adapt --config /etc/vpn-web/Caddyfile --adapter caddyfile >/dev/null 2>&1 ||
+  die "Caddy didn't accept its settings. Check SUB_DOMAIN and the ports."
+
+say "Setting up the services"
+cat > /etc/systemd/system/vpn-sing-box.service <<'EOF'
+[Unit]
+Description=ContiNET Personal VPN server (sing-box)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vpn
+Group=vpn
+ExecStart=/usr/local/bin/sing-box run -c /etc/vpn/sing-box.json -D /var/lib/vpn/sing-box
+ExecReload=/bin/kill -HUP $MAINPID
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/vpn-caddy.service <<'EOF'
+[Unit]
+Description=ContiNET Personal links and panel (Caddy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vpn-web
+Group=vpn-web
+Environment=XDG_DATA_HOME=/var/lib/vpn/caddy XDG_CONFIG_HOME=/var/lib/vpn/caddy
+ExecStart=/usr/local/bin/caddy run --config /etc/vpn-web/Caddyfile --adapter caddyfile
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/vpn-panel.service <<'EOF'
+[Unit]
+Description=ContiNET Personal web panel
+After=network.target
+
+[Service]
+User=vpn
+Group=vpn
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/bin/vpn serve
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/vpn-guard.service <<'EOF'
+[Unit]
+Description=ContiNET Personal guard (thread, device and data limits)
+After=vpn-sing-box.service
+
+[Service]
+User=vpn
+Group=vpn
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/bin/vpn guard
+RuntimeDirectory=vpn-guard
+RuntimeDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+
+say "Checking ports"
+systemctl stop vpn-guard vpn-panel vpn-caddy vpn-sing-box 2>/dev/null || true
+port_user() {  # t|u PORT -> name of the program listening there, or nothing
+  ss -H -l"$1"np "sport = :$2" 2>/dev/null | grep -o 'users:(("[^"]*"' | head -1 | cut -d'"' -f2 || true
+}
+if command -v ss >/dev/null 2>&1; then
+  checks=("t $VLESS_PORT" "t $SUB_PORT" "t $SUB_HTTP_PORT" "t $PANEL_PORT" "t $API_PORT" "t $PROBE_PORT")
+  [ "$HY2" = yes ] && checks+=("u $HY2_PORT")
+  for c in "${checks[@]}"; do
+    read -r proto port <<< "$c"
+    label="$port/$([ "$proto" = t ] && echo TCP || echo UDP)"
+    who=$(port_user "$proto" "$port")
+    [ -n "$who" ] || continue
+    case "$who" in
+      sing-box|caddy)  # an earlier, single-file version of this VPN used the stock service names
+        echo "Port $label is used by an older $who service. Switching it over to vpn-$who."
+        systemctl disable --now "$who" >/dev/null 2>&1 || true
+        sleep 1
+        [ -z "$(port_user "$proto" "$port")" ] || die "Port $label is still in use by $who. Stop it, then run this again." ;;
+      *) die "Port $label is already used by $who. Free it, or pick another port at the top of setup.sh." ;;
+    esac
+  done
+fi
+
+ports=("$VLESS_PORT/tcp" "$SUB_PORT/tcp" "$SUB_HTTP_PORT/tcp"); [ "$HY2" = yes ] && ports+=("$HY2_PORT/udp")
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+  say "Opening ports in ufw"
+  for p in "${ports[@]}"; do ufw allow "$p" >/dev/null; done
+fi
+
+if [ "$BBR" = yes ]; then
+  say "Turning on BBR"
+  modprobe tcp_bbr 2>/dev/null || true
+  printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc/sysctl.d/99-vpn-bbr.conf
+  sysctl -p /etc/sysctl.d/99-vpn-bbr.conf >/dev/null 2>&1 || echo "(BBR isn't available on this kernel; skipping.)"
+fi
+
+say "Starting everything"
+"$VPN" restart
+
+say "Adding proxy countries"
+added=0
+while IFS= read -r line; do
+  line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+  [ -n "$line" ] || continue
+  printf '%s\n' "$line" | "$VPN" setup-proxy "$PROXY_LIMIT"
+  added=1
+done <<< "$PROXIES"
+if [ "$added" = 0 ] && [ -t 0 ] && [ "$(python3 -c 'import json; print(len(json.load(open("/etc/vpn/nodes.json"))))')" = 1 ]; then
+  echo "Add your SOCKS5 proxies. Each is named after the country it exits in (you can also do this later in the panel)."
+  while read -rsp "Proxy as host:port:user:pass or user:pass@host:port (hidden; just Enter to finish): " p && [ -n "$p" ]; do
+    echo
+    printf '%s\n' "$p" | "$VPN" setup-proxy "$PROXY_LIMIT" || true
+  done
+  echo
+fi
+
+if [ -n "$NORD_USER$NORD_PASS$NORD_PLACES" ]; then
+  say "Adding NordVPN proxies"
+  printf '%s\n%s\n' "$NORD_USER" "$NORD_PASS" | "$VPN" setup-nord "$NORD_PLACES" || echo "(Some NordVPN places weren't added; see above.)"
+fi
+
+say "Checking exits"
+"$VPN" test
+say "Your subscription links"
+sleep 5
+"$VPN" sub
+if [ "$PANEL" = yes ]; then say "Your web panel"; "$VPN" panel; fi
+echo
+echo "ContiNET Personal is ready. If your cloud provider has its own firewall, open: TCP $VLESS_PORT, TCP $SUB_PORT, TCP $SUB_HTTP_PORT$([ "$HY2" = yes ] && echo ", UDP $HY2_PORT")."
+echo "Later: vpn list | vpn add | vpn rename NAME NEW | vpn remove NAME | vpn sub | vpn panel | vpn usage | vpn limit NAME N | vpn status"

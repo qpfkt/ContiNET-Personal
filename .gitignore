@@ -1,0 +1,4 @@
+# Filled-in copies with real proxies or passwords stay on your machine.
+*.local.sh
+*.local.txt
+__pycache__/
